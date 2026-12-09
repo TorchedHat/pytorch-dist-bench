@@ -5,12 +5,14 @@ metadata, and statistics code. This is the single place to fix
 measurement methodology.
 """
 
+import ctypes
 import json
 import os
 import platform
 import socket
 import subprocess
 import time
+import warnings
 from datetime import datetime, timedelta, timezone
 
 import torch
@@ -192,6 +194,32 @@ def reset_nccl_tuning(fn, warmup=20, group=None):
     torch.cuda.synchronize()
 
 
+def _get_nccl_runtime_version():
+    """Query PyTorch's linked NCCL library during metadata collection."""
+    try:
+        # Resolve through PyTorch's dependency tree: loading libnccl by name
+        # could select a different installation from the one PyTorch uses.
+        library = ctypes.CDLL(torch._C.__file__)
+        get_version = library.ncclGetVersion
+        get_version.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        get_version.restype = ctypes.c_int
+        version = ctypes.c_int()
+        status = get_version(ctypes.byref(version))
+        if status != 0 or version.value <= 0:
+            raise ValueError(
+                f"ncclGetVersion returned status={status}, version={version.value}")
+        # NCCL <= 2.8 used major*1000; later versions use major*10000.
+        scale = 10000 if version.value >= 10000 else 1000
+        major, remainder = divmod(version.value, scale)
+        minor, patch = divmod(remainder, 100)
+        return f"{major}.{minor}.{patch}"
+    except (OSError, AttributeError, ValueError) as exc:
+        # For example, statically linked builds may hide ncclGetVersion.
+        warnings.warn(f"Could not query runtime NCCL version: {exc}",
+                      RuntimeWarning, stacklevel=2)
+        return "unknown"
+
+
 def collect_metadata(benchmark_name, **kwargs):
     """Standard JSON metadata envelope for benchmark results.
 
@@ -206,7 +234,8 @@ def collect_metadata(benchmark_name, **kwargs):
         "pytorch_version": torch.__version__,
         "pytorch_commit": getattr(torch.version, "git_version", "unknown"),
         "cuda_version": torch.version.cuda or "unknown",
-        "nccl_version": f"{nccl_ver[0]}.{nccl_ver[1]}.{nccl_ver[2]}",
+        "nccl_build_version": f"{nccl_ver[0]}.{nccl_ver[1]}.{nccl_ver[2]}",
+        "nccl_runtime_version": _get_nccl_runtime_version(),
         "gpu": torch.cuda.get_device_name(),
         "gpu_count": local_gpu_count,
         "gpu_driver": _get_gpu_driver(),
