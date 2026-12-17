@@ -19,6 +19,7 @@ Usage:
 """
 
 import argparse
+import inspect
 
 import torch
 import torch.distributed as dist
@@ -40,6 +41,29 @@ MODELS = {
 }
 
 SEQ_LENGTHS = [128, 512, 2048, 8192]
+
+
+# PyTorch 2.16 adds explicit scaling/swizzle recipes to these private APIs
+# and removes result_scales from all-gather. Resolve once, outside timing.
+def _scaled_op_kwargs(op):
+    params = inspect.signature(op).parameters
+    kwargs = {}
+    if "scaling_type_a" in params:
+        from torch.nn.functional import ScalingType, SwizzleType
+
+        kwargs.update(
+            scaling_type_a=ScalingType.TensorWise.value,
+            scaling_type_b=ScalingType.TensorWise.value,
+            swizzle_type_a=SwizzleType.NO_SWIZZLE.value,
+            swizzle_type_b=SwizzleType.NO_SWIZZLE.value,
+        )
+    if "result_scales" in params:
+        kwargs["result_scales"] = [None]
+    return kwargs
+
+
+_RS_KWARGS = _scaled_op_kwargs(symm_mem._fused_scaled_matmul_reduce_scatter)
+_AG_KWARGS = _scaled_op_kwargs(symm_mem._fused_all_gather_scaled_matmul)
 
 
 
@@ -65,9 +89,12 @@ def bench_reduce_scatter(group_name, rank, world_size, seq_len, K, N,
     def fused():
         # Fresh list each call: the impl mutates output_shape in-place
         return symm_mem._fused_scaled_matmul_reduce_scatter(
-            A_fp8, B_fp8, A_scale, B_scale,
-            "sum", 0, 0, group_name, [seq_len, N],
+            A=A_fp8, B=B_fp8, A_scale=A_scale, B_scale=B_scale,
+            reduce_op="sum", orig_scatter_dim=0,
+            scatter_dim_after_maybe_reshape=0,
+            group_name=group_name, output_shape=[seq_len, N],
             out_dtype=torch.bfloat16, use_fast_accum=True,
+            **_RS_KWARGS,
         )
 
     reset_nccl_tuning(unfused)
@@ -106,10 +133,11 @@ def bench_all_gather(group_name, rank, world_size, seq_len, K, N,
 
     def fused():
         return symm_mem._fused_all_gather_scaled_matmul(
-            x_fp8, [W_fp8], x_scale, [W_scale],
+            A_shard=x_fp8, Bs=[W_fp8], A_scale=x_scale, B_scales=[W_scale],
             gather_dim=0, group_name=group_name,
-            biases=[None], result_scales=[None],
+            biases=[None],
             out_dtypes=[torch.bfloat16], use_fast_accum=[True],
+            **_AG_KWARGS,
         )
 
     reset_nccl_tuning(unfused)
@@ -296,9 +324,12 @@ def main():
 
                 def fused_fp8():
                     return symm_mem._fused_scaled_matmul_reduce_scatter(
-                        A_fp8, B_fp8, A_scale, B_scale,
-                        "sum", 0, 0, group_name, [seq_len, N],
+                        A=A_fp8, B=B_fp8, A_scale=A_scale, B_scale=B_scale,
+                        reduce_op="sum", orig_scatter_dim=0,
+                        scatter_dim_after_maybe_reshape=0,
+                        group_name=group_name, output_shape=[seq_len, N],
                         out_dtype=torch.bfloat16, use_fast_accum=True,
+                        **_RS_KWARGS,
                     )
                 s_fp8 = bench(fused_fp8, warmup=args.warmup, iters=args.iters)
 
